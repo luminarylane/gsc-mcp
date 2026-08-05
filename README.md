@@ -80,6 +80,8 @@ Based on [MCP-GSC](https://github.com/nicholasgcoles/mcp-gsc) by Amin Foroutan, 
 
 ### Installation
 
+Published package: [luminarylane-gsc-mcp on PyPI](https://pypi.org/project/luminarylane-gsc-mcp/)
+
 ```bash
 # Run without a global install
 uvx --from luminarylane-gsc-mcp luminarylane-gsc-mcp
