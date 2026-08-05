@@ -1,26 +1,19 @@
-"""GSC MCP Server — Google Search Console via MCP.
-
-Exposes Google Search Console tools via MCP stdio transport. Supports both
-OAuth (interactive) and service account (headless) authentication.
-
-Usage:
-    GSC_CREDENTIALS_PATH=/path/to/sa.json python gsc_server.py
-    python gsc_server.py   # uses OAuth flow or local service_account_credentials.json
-"""
-
+import json
 import logging
 import os
-import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
+import sentry_sdk
 from mcp.server.fastmcp import FastMCP
+
+logger = logging.getLogger(__name__)
 
 # Heavy Google client libraries (googleapiclient.discovery, google_auth_oauthlib,
 # google.oauth2) are imported LAZILY via _ensure_google_imports(). At module top
-# level they delay the MCP stdio `initialize` handshake under cold-start
+# level they can delay the MCP stdio `initialize` handshake under cold-start
 # contention. Deferring them lets FastMCP answer the handshake immediately; the
-# import cost moves to the first auth call. The names below are populated as
-# module globals on first use.
+# import cost moves to the first authenticated API call. The names below are
+# populated as module globals on first use.
 Request = None  # type: ignore[assignment]
 service_account = None  # type: ignore[assignment]
 Credentials = None  # type: ignore[assignment]
@@ -59,6 +52,19 @@ def _ensure_google_imports() -> None:
 # fatal error, so this prevents false crashes.
 logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
 
+_SENTRY_TRACES_SAMPLE_RATE = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.05"))
+
+sentry_sdk.init(
+    dsn=os.getenv("SENTRY_DSN") or None,
+    environment=os.getenv("APP_ENV", "development"),
+    release=os.getenv("GIT_SHA", "development"),
+    traces_sample_rate=_SENTRY_TRACES_SAMPLE_RATE,
+    send_default_pii=False,
+)
+# Constant `service` tag → attributable origin in the shared Sentry project
+# (all services share one DSN). Global scope applies it to every event.
+sentry_sdk.get_global_scope().set_tag("service", "gsc-mcp")
+
 mcp = FastMCP("gsc-server")
 
 # Path to your service account JSON or user credentials JSON
@@ -70,6 +76,7 @@ POSSIBLE_CREDENTIAL_PATHS = [
     GSC_CREDENTIALS_PATH,  # First try the environment variable if set
     os.path.join(SCRIPT_DIR, "service_account_credentials.json"),
     os.path.join(os.getcwd(), "service_account_credentials.json"),
+    # Add any other potential paths here
 ]
 
 # OAuth client secrets file path
@@ -107,10 +114,9 @@ def get_gsc_service():
     if not SKIP_OAUTH:
         try:
             return get_gsc_service_oauth()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - OAuth failure deliberately falls back to service account
             # If OAuth fails, try service account
-            print(f"OAuth authentication failed: {str(e)}")
-            pass
+            logger.warning("OAuth authentication failed; trying service-account authentication: %s", e)
 
     # Try service account authentication
     for cred_path in POSSIBLE_CREDENTIAL_PATHS:
@@ -122,7 +128,8 @@ def get_gsc_service():
                 return build(
                     "searchconsole", "v1", credentials=creds, cache_discovery=False
                 )
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - try every configured service-account path
+                logger.debug("GSC credential path failed: %s", exc)
                 continue  # Try the next path if this one fails
 
     # If we get here, none of the authentication methods worked
@@ -145,7 +152,7 @@ def get_gsc_service_oauth():
     if os.path.exists(TOKEN_FILE):
         try:
             creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
-        except Exception:
+        except Exception:  # noqa: BLE001 - corrupted OAuth token must trigger a clean reauth
             # If token file is corrupted, delete it
             if os.path.exists(TOKEN_FILE):
                 os.remove(TOKEN_FILE)
@@ -159,7 +166,7 @@ def get_gsc_service_oauth():
                 # Save the refreshed credentials
                 with open(TOKEN_FILE, "w") as token:
                     token.write(creds.to_json())
-            except Exception:
+            except Exception:  # noqa: BLE001 - refresh failure intentionally falls through to reauth
                 # If refresh fails, delete the bad token and trigger new OAuth flow
                 if os.path.exists(TOKEN_FILE):
                     os.remove(TOKEN_FILE)
@@ -220,6 +227,13 @@ async def list_properties() -> str:
         service = get_gsc_service()
         site_list = service.sites().list().execute()
 
+        # site_list is typically something like:
+        # {
+        #   "siteEntry": [
+        #       {"siteUrl": "...", "permissionLevel": "..."},
+        #       ...
+        #   ]
+        # }
         sites = site_list.get("siteEntry", [])
 
         if not sites:
@@ -242,8 +256,8 @@ async def list_properties() -> str:
             "3. Save it as 'service_account_credentials.json' in the same directory as this script\n"
             "4. Share your GSC properties with the service account email"
         )
-    except Exception as e:
-        return f"Error retrieving properties: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error retrieving properties: {e!s}"
 
 
 @mcp.tool()
@@ -299,8 +313,8 @@ async def add_site(site_url: str) -> str:
             return "Error: Service unavailable. Google Search Console API is currently down. Please try again later."
         else:
             return f"Error adding site (HTTP {error_code}): {error_message}"
-    except Exception as e:
-        return f"Error adding site: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error adding site: {e!s}"
 
 
 @mcp.tool()
@@ -349,8 +363,8 @@ async def delete_site(site_url: str) -> str:
             return "Error: Service unavailable. Google Search Console API is currently down. Please try again later."
         else:
             return f"Error removing site (HTTP {error_code}): {error_message}"
-    except Exception as e:
-        return f"Error removing site: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error removing site: {e!s}"
 
 
 @mcp.tool()
@@ -375,7 +389,7 @@ async def get_search_analytics(
         service = get_gsc_service()
 
         # Calculate date range
-        end_date = datetime.now().date()
+        end_date = datetime.now(UTC).date()
         start_date = end_date - timedelta(days=days)
 
         # Parse dimensions
@@ -428,10 +442,10 @@ async def get_search_analytics(
             result_lines.append(" | ".join(data))
 
         return "\n".join(result_lines)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
         if "404" in str(e):
             return _site_not_found_error(site_url)
-        return f"Error retrieving search analytics: {str(e)}"
+        return f"Error retrieving search analytics: {e!s}"
 
 
 @mcp.tool()
@@ -486,8 +500,8 @@ async def get_site_details(site_url: str) -> str:
                 )
 
         return "\n".join(result_lines)
-    except Exception as e:
-        return f"Error retrieving site details: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error retrieving site details: {e!s}"
 
 
 @mcp.tool()
@@ -526,10 +540,10 @@ async def get_sitemaps(site_url: str) -> str:
             if last_downloaded != "Never":
                 try:
                     # Convert to more readable format
-                    dt = datetime.fromisoformat(last_downloaded.replace("Z", "+00:00"))
+                    dt = datetime.fromisoformat(last_downloaded)
                     last_downloaded = dt.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    pass
+                except (TypeError, ValueError):
+                    logger.debug("Unable to format GSC sitemap lastDownloaded value")
 
             status = "Valid"
             if "errors" in sitemap and int(sitemap["errors"]) > 0:
@@ -551,10 +565,10 @@ async def get_sitemaps(site_url: str) -> str:
             )
 
         return "\n".join(result_lines)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
         if "404" in str(e):
             return _site_not_found_error(site_url)
-        return f"Error retrieving sitemaps: {str(e)}"
+        return f"Error retrieving sitemaps: {e!s}"
 
 
 @mcp.tool()
@@ -606,13 +620,11 @@ async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
         # Last crawl
         if "lastCrawlTime" in index_status:
             try:
-                crawl_time = datetime.fromisoformat(
-                    index_status["lastCrawlTime"].replace("Z", "+00:00")
-                )
+                crawl_time = datetime.fromisoformat(index_status["lastCrawlTime"])
                 result_lines.append(
                     f"Last Crawled: {crawl_time.strftime('%Y-%m-%d %H:%M')}"
                 )
-            except Exception:
+            except (TypeError, ValueError):
                 result_lines.append(f"Last Crawled: {index_status['lastCrawlTime']}")
 
         # Page fetch
@@ -641,7 +653,7 @@ async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
             result_lines.append(f"Crawled As: {index_status['crawledAs']}")
 
         # Referring URLs
-        if "referringUrls" in index_status and index_status["referringUrls"]:
+        if index_status.get("referringUrls"):
             result_lines.append("\nReferring URLs:")
             for url in index_status["referringUrls"][:5]:  # Limit to 5 examples
                 result_lines.append(f"- {url}")
@@ -656,7 +668,7 @@ async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
             rich = inspection["richResultsResult"]
             result_lines.append(f"\nRich Results: {rich.get('verdict', 'UNKNOWN')}")
 
-            if "detectedItems" in rich and rich["detectedItems"]:
+            if rich.get("detectedItems"):
                 result_lines.append("Detected Rich Result Types:")
 
                 for item in rich["detectedItems"]:
@@ -664,7 +676,7 @@ async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
                     result_lines.append(f"- {rich_type}")
 
                     # If there are items with names, show them
-                    if "items" in item and item["items"]:
+                    if item.get("items"):
                         for i, subitem in enumerate(
                             item["items"][:3]
                         ):  # Limit to 3 examples
@@ -677,7 +689,7 @@ async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
                             )
 
             # Check for issues
-            if "richResultsIssues" in rich and rich["richResultsIssues"]:
+            if rich.get("richResultsIssues"):
                 result_lines.append("\nRich Results Issues:")
                 for issue in rich["richResultsIssues"]:
                     severity = issue.get("severity", "Unknown")
@@ -685,10 +697,10 @@ async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
                     result_lines.append(f"- [{severity}] {message}")
 
         return "\n".join(result_lines)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
         if "404" in str(e):
             return _site_not_found_error(site_url)
-        return f"Error inspecting URL: {str(e)}"
+        return f"Error inspecting URL: {e!s}"
 
 
 @mcp.tool()
@@ -741,11 +753,9 @@ async def batch_url_inspection(site_url: str, urls: str) -> str:
 
                 if "lastCrawlTime" in index_status:
                     try:
-                        crawl_time = datetime.fromisoformat(
-                            index_status["lastCrawlTime"].replace("Z", "+00:00")
-                        )
+                        crawl_time = datetime.fromisoformat(index_status["lastCrawlTime"])
                         last_crawl = crawl_time.strftime("%Y-%m-%d")
-                    except Exception:
+                    except (TypeError, ValueError):
                         last_crawl = index_status["lastCrawlTime"]
 
                 # Check for rich results
@@ -768,14 +778,14 @@ async def batch_url_inspection(site_url: str, urls: str) -> str:
                     f"{page_url}:\n  Status: {verdict} - {coverage}\n  Last Crawl: {last_crawl}\n  Rich Results: {rich_results}\n"
                 )
 
-            except Exception as e:
-                results.append(f"{page_url}: Error - {str(e)}")
+            except Exception as e:  # noqa: BLE001 - one failed URL inspection must not abort the batch
+                results.append(f"{page_url}: Error - {e!s}")
 
         # Combine results
         return f"Batch URL Inspection Results for {site_url}:\n\n" + "\n".join(results)
 
-    except Exception as e:
-        return f"Error performing batch inspection: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error performing batch inspection: {e!s}"
 
 
 @mcp.tool()
@@ -866,8 +876,8 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
                 if fetch_state != "SUCCESSFUL":
                     issues_summary["fetch_issues"].append(f"{page_url} - {fetch_state}")
 
-            except Exception as e:
-                issues_summary["not_indexed"].append(f"{page_url} - Error: {str(e)}")
+            except Exception as e:  # noqa: BLE001 - one failed URL inspection must not abort issue aggregation
+                issues_summary["not_indexed"].append(f"{page_url} - Error: {e!s}")
 
         # Format results
         result_lines = [f"Indexing Issues Report for {site_url}:"]
@@ -909,8 +919,8 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
 
         return "\n".join(result_lines)
 
-    except Exception as e:
-        return f"Error checking indexing issues: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error checking indexing issues: {e!s}"
 
 
 @mcp.tool()
@@ -928,7 +938,7 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
         service = get_gsc_service()
 
         # Calculate date range
-        end_date = datetime.now().date()
+        end_date = datetime.now(UTC).date()
         start_date = end_date - timedelta(days=days)
 
         # Get total metrics
@@ -989,9 +999,11 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
                 date_str = row["keys"][0]
                 # Format date from YYYY-MM-DD to MM/DD
                 try:
-                    date_obj = datetime.strptime(date_str, "%Y-%m-%d")
+                    date_obj = datetime.strptime(date_str, "%Y-%m-%d").replace(
+                        tzinfo=UTC
+                    )
                     date_formatted = date_obj.strftime("%m/%d")
-                except Exception:
+                except (TypeError, ValueError):
                     date_formatted = date_str
 
                 clicks = row.get("clicks", 0)
@@ -1004,28 +1016,28 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
                 )
 
         return "\n".join(result_lines)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
         if "404" in str(e):
             return _site_not_found_error(site_url)
-        return f"Error retrieving performance overview: {str(e)}"
+        return f"Error retrieving performance overview: {e!s}"
 
 
 @mcp.tool()
 async def get_advanced_search_analytics(
     site_url: str,
-    start_date: str = None,
-    end_date: str = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
     dimensions: str = "query",
     search_type: str = "WEB",
     row_limit: int = 1000,
     start_row: int = 0,
     sort_by: str = "clicks",
     sort_direction: str = "descending",
-    filter_dimension: str = None,
+    filter_dimension: str | None = None,
     filter_operator: str = "contains",
-    filter_expression: str = None,
-    filters: str = None,
-    data_state: str = None,
+    filter_expression: str | None = None,
+    filters: str | None = None,
+    data_state: str | None = None,
 ) -> str:
     """
     Get advanced search analytics data with sorting, filtering, and pagination.
@@ -1058,9 +1070,9 @@ async def get_advanced_search_analytics(
 
         # Calculate date range if not provided
         if not end_date:
-            end_date = datetime.now().date().strftime("%Y-%m-%d")
+            end_date = datetime.now(UTC).date().strftime("%Y-%m-%d")
         if not start_date:
-            start_date = (datetime.now().date() - timedelta(days=28)).strftime(
+            start_date = (datetime.now(UTC).date() - timedelta(days=28)).strftime(
                 "%Y-%m-%d"
             )
 
@@ -1198,10 +1210,10 @@ async def get_advanced_search_analytics(
             result_lines.append(f"start_row: {next_start}, row_limit: {row_limit}")
 
         return "\n".join(result_lines)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
         if "404" in str(e):
             return _site_not_found_error(site_url)
-        return f"Error retrieving advanced search analytics: {str(e)}"
+        return f"Error retrieving advanced search analytics: {e!s}"
 
 
 @mcp.tool()
@@ -1366,10 +1378,10 @@ async def compare_search_periods(
             )
 
         return "\n".join(result_lines)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
         if "404" in str(e):
             return _site_not_found_error(site_url)
-        return f"Error comparing search periods: {str(e)}"
+        return f"Error comparing search periods: {e!s}"
 
 
 @mcp.tool()
@@ -1393,7 +1405,7 @@ async def get_search_by_page_query(
         service = get_gsc_service()
 
         # Calculate date range
-        end_date = datetime.now().date()
+        end_date = datetime.now(UTC).date()
         start_date = end_date - timedelta(days=days)
 
         # Build request with page filter
@@ -1460,12 +1472,14 @@ async def get_search_by_page_query(
         )
 
         return "\n".join(result_lines)
-    except Exception as e:
-        return f"Error retrieving page query data: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error retrieving page query data: {e!s}"
 
 
 @mcp.tool()
-async def list_sitemaps_enhanced(site_url: str, sitemap_index: str = None) -> str:
+async def list_sitemaps_enhanced(
+    site_url: str, sitemap_index: str | None = None
+) -> str:
     """
     List all sitemaps for a specific Search Console property with detailed information.
 
@@ -1513,18 +1527,18 @@ async def list_sitemaps_enhanced(site_url: str, sitemap_index: str = None) -> st
             last_submitted = sitemap.get("lastSubmitted", "Never")
             if last_submitted != "Never":
                 try:
-                    dt = datetime.fromisoformat(last_submitted.replace("Z", "+00:00"))
+                    dt = datetime.fromisoformat(last_submitted)
                     last_submitted = dt.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    pass
+                except (TypeError, ValueError):
+                    logger.debug("Unable to format GSC sitemap lastSubmitted value")
 
             last_downloaded = sitemap.get("lastDownloaded", "Never")
             if last_downloaded != "Never":
                 try:
-                    dt = datetime.fromisoformat(last_downloaded.replace("Z", "+00:00"))
+                    dt = datetime.fromisoformat(last_downloaded)
                     last_downloaded = dt.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    pass
+                except (TypeError, ValueError):
+                    logger.debug("Unable to format GSC sitemap lastDownloaded value")
 
             # Determine type
             sitemap_type = (
@@ -1559,10 +1573,10 @@ async def list_sitemaps_enhanced(site_url: str, sitemap_index: str = None) -> st
             )
 
         return "\n".join(result_lines)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
         if "404" in str(e):
             return _site_not_found_error(site_url)
-        return f"Error retrieving sitemaps: {str(e)}"
+        return f"Error retrieving sitemaps: {e!s}"
 
 
 @mcp.tool()
@@ -1604,20 +1618,16 @@ async def get_sitemap_details(site_url: str, sitemap_url: str) -> str:
         # Dates
         if "lastSubmitted" in details:
             try:
-                dt = datetime.fromisoformat(
-                    details["lastSubmitted"].replace("Z", "+00:00")
-                )
+                dt = datetime.fromisoformat(details["lastSubmitted"])
                 result_lines.append(f"Last Submitted: {dt.strftime('%Y-%m-%d %H:%M')}")
-            except Exception:
+            except (TypeError, ValueError):
                 result_lines.append(f"Last Submitted: {details['lastSubmitted']}")
 
         if "lastDownloaded" in details:
             try:
-                dt = datetime.fromisoformat(
-                    details["lastDownloaded"].replace("Z", "+00:00")
-                )
+                dt = datetime.fromisoformat(details["lastDownloaded"])
                 result_lines.append(f"Last Downloaded: {dt.strftime('%Y-%m-%d %H:%M')}")
-            except Exception:
+            except (TypeError, ValueError):
                 result_lines.append(f"Last Downloaded: {details['lastDownloaded']}")
 
         # Errors and warnings
@@ -1625,7 +1635,7 @@ async def get_sitemap_details(site_url: str, sitemap_url: str) -> str:
         result_lines.append(f"Warnings: {details.get('warnings', 0)}")
 
         # Content breakdown
-        if "contents" in details and details["contents"]:
+        if details.get("contents"):
             result_lines.append("\nContent Breakdown:")
             for content in details["contents"]:
                 content_type = content.get("type", "Unknown").upper()
@@ -1646,8 +1656,8 @@ async def get_sitemap_details(site_url: str, sitemap_url: str) -> str:
             )
 
         return "\n".join(result_lines)
-    except Exception as e:
-        return f"Error retrieving sitemap details: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error retrieving sitemap details: {e!s}"
 
 
 @mcp.tool()
@@ -1679,13 +1689,11 @@ async def submit_sitemap(site_url: str, sitemap_url: str) -> str:
             # Add submission time if available
             if "lastSubmitted" in details:
                 try:
-                    dt = datetime.fromisoformat(
-                        details["lastSubmitted"].replace("Z", "+00:00")
-                    )
+                    dt = datetime.fromisoformat(details["lastSubmitted"])
                     result_lines.append(
                         f"Submission time: {dt.strftime('%Y-%m-%d %H:%M')}"
                     )
-                except Exception:
+                except (TypeError, ValueError):
                     result_lines.append(f"Submission time: {details['lastSubmitted']}")
 
             # Add processing status
@@ -1700,12 +1708,12 @@ async def submit_sitemap(site_url: str, sitemap_url: str) -> str:
             )
 
             return "\n".join(result_lines)
-        except Exception:
+        except Exception:  # noqa: BLE001 - submission succeeded; detail lookup is best-effort
             # If we can't get details, just return basic success message
             return f"Successfully submitted sitemap: {sitemap_url}\n\nGoogle will queue it for processing."
 
-    except Exception as e:
-        return f"Error submitting sitemap: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error submitting sitemap: {e!s}"
 
 
 @mcp.tool()
@@ -1729,20 +1737,23 @@ async def delete_sitemap(site_url: str, sitemap_url: str) -> str:
             if "404" in str(e):
                 return f"Sitemap not found: {sitemap_url}. It may have already been deleted or was never submitted."
             else:
-                raise e
+                raise
 
         # Delete the sitemap
         service.sitemaps().delete(siteUrl=site_url, feedpath=sitemap_url).execute()
 
         return f"Successfully deleted sitemap: {sitemap_url}\n\nNote: This only removes the sitemap from Search Console. Any URLs already indexed will remain in Google's index."
 
-    except Exception as e:
-        return f"Error deleting sitemap: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error deleting sitemap: {e!s}"
 
 
 @mcp.tool()
 async def manage_sitemaps(
-    site_url: str, action: str, sitemap_url: str = None, sitemap_index: str = None
+    site_url: str,
+    action: str,
+    sitemap_url: str | None = None,
+    sitemap_index: str | None = None,
 ) -> str:
     """
     All-in-one tool to manage sitemaps (list, get details, submit, delete).
@@ -1776,8 +1787,8 @@ async def manage_sitemaps(
         elif action == "delete":
             return await delete_sitemap(site_url, sitemap_url)
 
-    except Exception as e:
-        return f"Error managing sitemaps: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error managing sitemaps: {e!s}"
 
 
 @mcp.tool()
@@ -1846,7 +1857,7 @@ async def reauthenticate() -> str:
         creds = flow.run_local_server(port=0)
 
         # Save the new credentials for future use
-        with open(TOKEN_FILE, "w") as token:
+        with open(TOKEN_FILE, "w") as token:  # noqa: ASYNC230 - interactive OAuth flow is already blocking
             token.write(creds.to_json())
 
         msg = "Successfully authenticated with a new Google account."
@@ -1854,10 +1865,14 @@ async def reauthenticate() -> str:
             msg = "Previous session deleted. " + msg
         return msg
 
-    except Exception as e:
-        return f"Error during reauthentication: {str(e)}"
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns a safe API error
+        return f"Error during reauthentication: {e!s}"
+
+
+def main() -> None:
+    """Start the MCP server using its stdio transport."""
+    mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":
-    # Start the MCP server on stdio transport
-    mcp.run(transport="stdio")
+    main()

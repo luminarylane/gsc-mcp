@@ -1,7 +1,7 @@
 # GSC MCP Server
 
 [![MCP](https://img.shields.io/badge/MCP-1.0-blue)](https://modelcontextprotocol.io)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-green)](https://python.org)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-green)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
 A Model Context Protocol (MCP) server that connects Claude Desktop (and other MCP clients) to the Google Search Console API — query search analytics, inspect URLs, manage sitemaps, and compare performance across time periods.
@@ -58,7 +58,7 @@ Based on [MCP-GSC](https://github.com/nicholasgcoles/mcp-gsc) by Amin Foroutan, 
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.11+
 - A Google Cloud project with the Search Console API enabled
 - Claude Desktop (or any MCP-compatible client)
 
@@ -81,10 +81,11 @@ Based on [MCP-GSC](https://github.com/nicholasgcoles/mcp-gsc) by Amin Foroutan, 
 ### Installation
 
 ```bash
-git clone https://github.com/luminarylane/gsc-mcp.git
-cd gsc-mcp
-pip install -r requirements.txt
+# Run without a global install
+uvx --from luminarylane-gsc-mcp luminarylane-gsc-mcp
 ```
+
+Or install the package with `pip install luminarylane-gsc-mcp`.
 
 ### Configuration
 
@@ -93,8 +94,8 @@ pip install -r requirements.txt
 {
   "mcpServers": {
     "gsc": {
-      "command": "python",
-      "args": ["/path/to/gsc-mcp/gsc_server.py"],
+      "command": "uvx",
+      "args": ["--from", "luminarylane-gsc-mcp", "luminarylane-gsc-mcp"],
       "env": {
         "GSC_CREDENTIALS_PATH": "/path/to/service_account_credentials.json"
       }
@@ -114,7 +115,7 @@ pip install -r requirements.txt
 
 *At least one authentication method must be configured.
 
-Alternatively, place `service_account_credentials.json` or `client_secrets.json` in the `gsc-mcp/` directory.
+For local development only, credentials may be stored in files excluded by `.gitignore`; never commit them. Prefer the explicit environment-variable paths above.
 
 ## Usage Examples
 

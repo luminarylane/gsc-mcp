@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "luminarylane-gsc-mcp"
+version = "1.0.0"
+description = "Google Search Console tools for Model Context Protocol clients"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Luminary Lane" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "google-api-python-client>=2.0.0",
+  "google-auth>=2.0.0",
+  "google-auth-oauthlib>=1.2.1",
+  "mcp>=1.23.0,<2.0.0",
+  "sentry-sdk>=2.57.0",
+]
+
+[project.scripts]
+luminarylane-gsc-mcp = "gsc_server:main"
+
+[project.urls]
+Homepage = "https://github.com/luminarylane/gsc-mcp"
+Repository = "https://github.com/luminarylane/gsc-mcp.git"
+Issues = "https://github.com/luminarylane/gsc-mcp/issues"
+
+[tool.setuptools]
+py-modules = ["gsc_server"]
