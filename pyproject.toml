@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "luminarylane-gsc-mcp"
-version = "1.0.1"
+version = "1.0.2"
 description = "Google Search Console tools for Model Context Protocol clients"
 readme = "README.md"
 requires-python = ">=3.11"
